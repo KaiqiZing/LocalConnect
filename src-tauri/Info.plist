@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>LocalConnect requires Screen Recording permission to stream your 2K/4K display at native hardware refresh rate over LAN.</string>
+  <key>NSAccessibilityUsageDescription</key>
+  <string>LocalConnect requires Accessibility permission to inject mouse and keyboard events during bidirectional remote control.</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>LocalConnect discovers and connects to peer devices on the same local area network (LAN) for low-latency control.</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+</dict>
+</plist>

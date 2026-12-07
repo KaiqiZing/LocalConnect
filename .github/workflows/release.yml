@@ -1,0 +1,81 @@
+name: Cross-Platform Release Build
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+jobs:
+  build-installers:
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-latest
+            args: "--bundles nsis"
+            artifact_name: LocalConnect-Windows-x64-exe
+            artifact_path: target/release/bundle/nsis/*.exe
+            target_label: Windows (.exe NSIS)
+          - platform: macos-latest
+            args: "--target universal-apple-darwin --bundles dmg"
+            artifact_name: LocalConnect-macOS-Universal-dmg
+            artifact_path: target/universal-apple-darwin/release/bundle/dmg/*.dmg
+            target_label: macOS Universal (Apple Silicon M-Series + Intel .dmg)
+          - platform: ubuntu-22.04
+            args: "--bundles deb,appimage"
+            artifact_name: LocalConnect-Linux-x64
+            artifact_path: target/release/bundle/{deb/*.deb,appimage/*.AppImage}
+            target_label: Linux (.deb / .AppImage)
+
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - name: Install Linux Tauri system dependencies
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libx11-dev xdotool
+
+      - name: Install frontend dependencies & build UI
+        run: |
+          npm install
+          npm run build
+
+      - name: Run Rust unit & bidirectional E2E tests
+        run: cargo test --workspace
+
+      - name: Build Tauri native installers (${{ matrix.target_label }})
+        run: npx tauri build ${{ matrix.args }}
+
+      - name: Upload installer artifact (${{ matrix.artifact_name }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.artifact_path }}
+          if-no-files-found: error
+
+      - name: Attach installer to GitHub Release (on tag push)
+        if: github.ref_type == 'tag'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          shopt -s nullglob
+          for f in target/release/bundle/nsis/*.exe target/universal-apple-darwin/release/bundle/dmg/*.dmg target/release/bundle/deb/*.deb target/release/bundle/appimage/*.AppImage; do
+            echo "Uploading $f to release ${GITHUB_REF_NAME}"
+            gh release upload "${GITHUB_REF_NAME}" "$f" --clobber || true
+          done
