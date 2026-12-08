@@ -27,7 +27,9 @@ jobs:
           - platform: ubuntu-22.04
             args: "--bundles deb,appimage"
             artifact_name: LocalConnect-Linux-x64
-            artifact_path: target/release/bundle/{deb/*.deb,appimage/*.AppImage}
+            artifact_path: |
+              target/release/bundle/deb/*.deb
+              target/release/bundle/appimage/*.AppImage
             target_label: Linux (.deb / .AppImage)
 
     runs-on: ${{ matrix.platform }}
