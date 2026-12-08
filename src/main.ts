@@ -25,6 +25,8 @@ interface AppModel {
   useHardwareMaxHz: boolean;
   isFullscreen: boolean;
   dblClickFullscreen: boolean;
+  permDismissed: boolean;
+  wasMissingPerm: boolean;
   lastViewport: { width: number; height: number; dpr: number };
   toast: string | null;
 }
@@ -40,6 +42,8 @@ const model: AppModel = {
   useHardwareMaxHz: true,
   isFullscreen: false,
   dblClickFullscreen: true,
+  permDismissed: sessionStorage.getItem("lc_perm_dismissed") === "1",
+  wasMissingPerm: false,
   lastViewport: { width: 1920, height: 1080, dpr: window.devicePixelRatio || 1 },
   toast: null,
 };
@@ -140,7 +144,10 @@ function renderShell(): void {
           <div id="perm-status-detail" class="peer-meta">
             macOS 需开启「屏幕录制」与「辅助功能」权限，才能传输画面与接收鼠标点击控制。
           </div>
-          <button type="button" class="btn primary" id="request-perm-btn">请求系统授权</button>
+          <div class="row">
+            <button type="button" class="btn primary" id="request-perm-btn" style="flex:1;">请求系统授权</button>
+            <button type="button" class="btn" id="dismiss-perm-btn">我已开启</button>
+          </div>
         </section>
 
         <section class="card">
@@ -368,12 +375,20 @@ function updateUI(): void {
     if (permCard && permDetail && snap.permissions) {
       const missingScreen = !snap.permissions.screen_recording_granted;
       const missingAx = !snap.permissions.accessibility_granted;
-      permCard.hidden = !(missingScreen || missingAx);
-      if (missingScreen || missingAx) {
+      const hasMissing = missingScreen || missingAx;
+      if (!hasMissing) {
+        if (model.wasMissingPerm) {
+          model.wasMissingPerm = false;
+          showToast("「屏幕录制」与「辅助功能」权限已就绪，提醒已自动关闭");
+        }
+        permCard.hidden = true;
+      } else {
+        model.wasMissingPerm = true;
+        permCard.hidden = model.permDismissed;
         const items: string[] = [];
         if (missingScreen) items.push("屏幕录制（显示本机画面）");
         if (missingAx) items.push("辅助功能（允许对方鼠标/键盘控制）");
-        permDetail.textContent = `缺少权限：${items.join("、")}。授权后请重启 LocalConnect 生效。`;
+        permDetail.textContent = `缺少权限：${items.join("、")}。开启后切回本窗口会自动检测关闭（如已开启仍提示，可点击「我已开启」）。`;
       }
     }
   }
@@ -644,7 +659,7 @@ function wireEvents(): void {
     model.dblClickFullscreen = dblFsToggle.checked;
   });
 
-  // macOS privacy permissions button
+  // macOS privacy permissions button & dismiss
   document.getElementById("request-perm-btn")?.addEventListener("click", async () => {
     try {
       const perms = await backend.requestOsPermissions();
@@ -652,9 +667,31 @@ function wireEvents(): void {
         model.snapshot.permissions = perms;
       }
       updateUI();
-      showToast("已弹出系统授权提示，请在系统设置中勾选 LocalConnect 后重启应用");
+      if (perms.screen_recording_granted && perms.accessibility_granted) {
+        showToast("「屏幕录制」与「辅助功能」权限均已开启");
+      } else {
+        showToast("已拉起系统授权，请在「隐私与安全性」勾选 LocalConnect 后切回本窗口");
+      }
     } catch (err) {
       showToast(`请求授权失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  });
+
+  document.getElementById("dismiss-perm-btn")?.addEventListener("click", () => {
+    model.permDismissed = true;
+    sessionStorage.setItem("lc_perm_dismissed", "1");
+    updateUI();
+  });
+
+  // Immediately re-check macOS permissions whenever the user returns from System Settings
+  window.addEventListener("focus", () => {
+    if (!model.snapshot) return;
+    const p = model.snapshot.permissions;
+    if (!p.screen_recording_granted || !p.accessibility_granted) {
+      void backend.getSystemSnapshot().then((latest) => {
+        model.snapshot = latest;
+        updateUI();
+      }).catch(() => {});
     }
   });
 
@@ -872,20 +909,28 @@ async function bootstrap(): Promise<void> {
   model.peers = peers;
   updateUI();
 
-  // Periodic LAN peer refresh & idle telemetry polling
+  // Periodic LAN peer refresh, permission auto-check & idle telemetry polling
   window.setInterval(async () => {
     try {
       model.peers = await backend.listDiscoveredPeers();
-      if (!model.status?.connected) {
+      const needsPermRecheck = Boolean(
+        model.snapshot &&
+          !model.permDismissed &&
+          (!model.snapshot.permissions.screen_recording_granted ||
+            !model.snapshot.permissions.accessibility_granted)
+      );
+      if (!model.status?.connected || needsPermRecheck) {
         const latest = await backend.getSystemSnapshot();
         model.snapshot = latest;
-        model.localTelemetry = latest.telemetry;
+        if (!model.status?.connected) {
+          model.localTelemetry = latest.telemetry;
+        }
       }
       updateUI();
     } catch {
       // ignore transient errors
     }
-  }, 3000);
+  }, 2000);
 }
 
 void bootstrap();

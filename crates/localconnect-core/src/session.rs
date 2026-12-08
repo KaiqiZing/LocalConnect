@@ -289,11 +289,15 @@ impl PeerNode {
         }
     }
 
-    /// Trigger OS-native privacy permission prompts (macOS Screen Recording & Accessibility).
+    /// Trigger OS-native privacy permission prompts ONLY for permissions not yet granted.
     pub fn request_os_permissions(&self) -> PermissionStatus {
+        let screen_ok = check_screen_capture_permission(false)
+            || check_screen_capture_permission(true);
+        let ax_ok = check_accessibility_permission(false)
+            || check_accessibility_permission(true);
         PermissionStatus {
-            screen_recording_granted: check_screen_capture_permission(true),
-            accessibility_granted: check_accessibility_permission(true),
+            screen_recording_granted: screen_ok,
+            accessibility_granted: ax_ok,
         }
     }
 
@@ -386,7 +390,10 @@ impl PeerNode {
             !cfg.synthetic_capture && !cfg.dry_run_input
         };
         if should_prompt_perms {
-            let _ = self.request_os_permissions();
+            static PROMPTED_ONCE: AtomicBool = AtomicBool::new(false);
+            if !PROMPTED_ONCE.swap(true, Ordering::SeqCst) {
+                let _ = self.request_os_permissions();
+            }
         }
         self.stop_host().await;
 

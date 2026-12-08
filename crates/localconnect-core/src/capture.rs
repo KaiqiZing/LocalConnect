@@ -3,6 +3,11 @@ use crate::protocol::VideoCodec;
 use image::codecs::jpeg::JpegEncoder;
 use image::{ColorType, ImageBuffer, Rgb};
 use std::io::Cursor;
+#[cfg(target_os = "macos")]
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[cfg(target_os = "macos")]
+static MACOS_SCREEN_CAPTURE_VERIFIED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone)]
 pub struct CapturedFrame {
@@ -14,10 +19,13 @@ pub struct CapturedFrame {
 }
 
 /// Check whether OS screen capture permission is currently granted (macOS Screen Recording).
-/// When `request_prompt` is true on macOS, triggers the native system Screen Recording prompt.
+/// When `request_prompt` is true on macOS, triggers the native system Screen Recording prompt only if not yet granted.
 pub fn check_screen_capture_permission(request_prompt: bool) -> bool {
     #[cfg(target_os = "macos")]
     {
+        if MACOS_SCREEN_CAPTURE_VERIFIED.load(Ordering::Relaxed) {
+            return true;
+        }
         #[link(name = "CoreGraphics", kind = "framework")]
         extern "C" {
             fn CGPreflightScreenCaptureAccess() -> bool;
@@ -25,10 +33,15 @@ pub fn check_screen_capture_permission(request_prompt: bool) -> bool {
         }
         unsafe {
             if CGPreflightScreenCaptureAccess() {
+                MACOS_SCREEN_CAPTURE_VERIFIED.store(true, Ordering::Relaxed);
                 return true;
             }
             if request_prompt {
-                return CGRequestScreenCaptureAccess();
+                let ok = CGRequestScreenCaptureAccess();
+                if ok {
+                    MACOS_SCREEN_CAPTURE_VERIFIED.store(true, Ordering::Relaxed);
+                }
+                return ok;
             }
             false
         }
@@ -285,9 +298,14 @@ fn capture_macos_screen_jpeg(
     jpeg_quality: u8,
 ) -> Option<CapturedFrame> {
     if let Some(frame) = capture_macos_coregraphics_jpeg(target_width, target_height, jpeg_quality) {
+        MACOS_SCREEN_CAPTURE_VERIFIED.store(true, Ordering::Relaxed);
         return Some(frame);
     }
-    capture_macos_screencapture_cli_jpeg(target_width, target_height, jpeg_quality)
+    if let Some(frame) = capture_macos_screencapture_cli_jpeg(target_width, target_height, jpeg_quality) {
+        MACOS_SCREEN_CAPTURE_VERIFIED.store(true, Ordering::Relaxed);
+        return Some(frame);
+    }
+    None
 }
 
 #[cfg(target_os = "macos")]

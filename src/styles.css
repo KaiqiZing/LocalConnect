@@ -516,7 +516,7 @@ body {
   height: 100%;
   object-fit: contain;
   outline: none;
-  cursor: crosshair;
+  cursor: default;
 }
 
 .stage-placeholder {
