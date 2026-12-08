@@ -42,7 +42,7 @@ const model: AppModel = {
   useHardwareMaxHz: true,
   isFullscreen: false,
   dblClickFullscreen: true,
-  permDismissed: sessionStorage.getItem("lc_perm_dismissed") === "1",
+  permDismissed: localStorage.getItem("lc_perm_dismissed_v1") === "1",
   wasMissingPerm: false,
   lastViewport: { width: 1920, height: 1080, dpr: window.devicePixelRatio || 1 },
   toast: null,
@@ -144,8 +144,9 @@ function renderShell(): void {
           <div id="perm-status-detail" class="peer-meta">
             macOS 需开启「屏幕录制」与「辅助功能」权限，才能传输画面与接收鼠标点击控制。
           </div>
-          <div class="row">
-            <button type="button" class="btn primary" id="request-perm-btn" style="flex:1;">请求系统授权</button>
+          <div class="row" style="flex-wrap:wrap;">
+            <button type="button" class="btn primary" id="request-perm-btn" style="flex:1;">请求授权</button>
+            <button type="button" class="btn" id="open-sys-perm-btn">系统设置</button>
             <button type="button" class="btn" id="dismiss-perm-btn">我已开启</button>
           </div>
         </section>
@@ -372,6 +373,7 @@ function updateUI(): void {
 
     const permCard = document.getElementById("macos-perm-card");
     const permDetail = document.getElementById("perm-status-detail");
+    const permBadge = document.getElementById("perm-status-badge");
     if (permCard && permDetail && snap.permissions) {
       const missingScreen = !snap.permissions.screen_recording_granted;
       const missingAx = !snap.permissions.accessibility_granted;
@@ -385,10 +387,17 @@ function updateUI(): void {
       } else {
         model.wasMissingPerm = true;
         permCard.hidden = model.permDismissed;
-        const items: string[] = [];
-        if (missingScreen) items.push("屏幕录制（显示本机画面）");
-        if (missingAx) items.push("辅助功能（允许对方鼠标/键盘控制）");
-        permDetail.textContent = `缺少权限：${items.join("、")}。开启后切回本窗口会自动检测关闭（如已开启仍提示，可点击「我已开启」）。`;
+        if (permBadge) {
+          permBadge.textContent =
+            !missingScreen && missingAx
+              ? "缺辅助功能"
+              : missingScreen && !missingAx
+                ? "缺屏幕录制"
+                : "待授权";
+        }
+        permDetail.textContent =
+          `屏幕录制: ${missingScreen ? "未授权" : "已开启"} · 辅助功能: ${missingAx ? "未授权" : "已开启"}。` +
+          `覆盖升级后如已勾选仍未生效，请点「系统设置」先删(-)后加(+)重新勾选。`;
       }
     }
   }
@@ -685,9 +694,15 @@ function wireEvents(): void {
     }
   });
 
+  document.getElementById("open-sys-perm-btn")?.addEventListener("click", () => {
+    void backend.openOsPrivacySettings();
+  });
+
   document.getElementById("dismiss-perm-btn")?.addEventListener("click", () => {
     model.permDismissed = true;
-    sessionStorage.setItem("lc_perm_dismissed", "1");
+    localStorage.setItem("lc_perm_dismissed_v1", "1");
+    const permCard = document.getElementById("macos-perm-card");
+    if (permCard) permCard.hidden = true;
     updateUI();
   });
 

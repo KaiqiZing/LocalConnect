@@ -25,6 +25,7 @@ export interface BackendTransport {
   setPairingPin(pin: string): Promise<void>;
   sendInput(event: InputEvent): Promise<void>;
   requestOsPermissions(): Promise<PermissionStatus>;
+  openOsPrivacySettings(): Promise<void>;
   setWindowFullscreen(fullscreen: boolean): Promise<boolean>;
   onEvent(handler: (ev: SessionEvent) => void): () => void;
 }
@@ -109,6 +110,11 @@ class TauriBackend implements BackendTransport {
   async requestOsPermissions(): Promise<PermissionStatus> {
     const invoke = await this.getInvoke();
     return invoke<PermissionStatus>("request_os_permissions");
+  }
+
+  async openOsPrivacySettings(): Promise<void> {
+    const invoke = await this.getInvoke();
+    await invoke("open_os_privacy_settings");
   }
 
   async setWindowFullscreen(fullscreen: boolean): Promise<boolean> {
@@ -229,6 +235,7 @@ class WebSocketBridgeBackend implements BackendTransport {
   requestOsPermissions(): Promise<PermissionStatus> {
     return this.call("request_os_permissions");
   }
+  async openOsPrivacySettings(): Promise<void> {}
   async setWindowFullscreen(fullscreen: boolean): Promise<boolean> {
     try {
       if (fullscreen && !document.fullscreenElement) {
@@ -400,6 +407,7 @@ class OfflinePreviewBackend implements BackendTransport {
   async requestOsPermissions(): Promise<PermissionStatus> {
     return { screen_recording_granted: true, accessibility_granted: true };
   }
+  async openOsPrivacySettings(): Promise<void> {}
   async setWindowFullscreen(fullscreen: boolean): Promise<boolean> {
     try {
       if (fullscreen && !document.fullscreenElement) {

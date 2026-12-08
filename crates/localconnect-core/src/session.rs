@@ -301,6 +301,16 @@ impl PeerNode {
         }
     }
 
+    /// Open macOS System Settings directly to Privacy & Security (Accessibility / Screen Recording).
+    pub fn open_os_privacy_settings(&self) {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = std::process::Command::new("open")
+                .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+                .spawn();
+        }
+    }
+
     pub async fn status(&self) -> SessionStatus {
         self.status.read().await.clone()
     }
@@ -384,16 +394,6 @@ impl PeerNode {
     pub async fn start_host(self: &Arc<Self>, port: u16, pin: Option<String>) -> Result<u16, SessionError> {
         if let Some(p) = pin {
             self.set_pairing_pin(p).await;
-        }
-        let should_prompt_perms = {
-            let cfg = self.config.read().await;
-            !cfg.synthetic_capture && !cfg.dry_run_input
-        };
-        if should_prompt_perms {
-            static PROMPTED_ONCE: AtomicBool = AtomicBool::new(false);
-            if !PROMPTED_ONCE.swap(true, Ordering::SeqCst) {
-                let _ = self.request_os_permissions();
-            }
         }
         self.stop_host().await;
 

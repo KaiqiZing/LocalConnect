@@ -422,6 +422,7 @@ fn inject_macos(event: &InputEvent) {
     extern "C" {
         fn CGMainDisplayID() -> u32;
         fn CGDisplayBounds(display: u32) -> CGRect;
+        fn CGWarpMouseCursorPosition(new_cursor_position: CGPoint) -> i32;
         fn CGEventSourceCreate(state_id: i32) -> *mut c_void;
         fn CGEventSourceSetLocalEventsSuppressionInterval(source: *mut c_void, seconds: f64);
         fn CGEventCreateMouseEvent(
@@ -471,9 +472,18 @@ fn inject_macos(event: &InputEvent) {
             CGEventSourceSetLocalEventsSuppressionInterval(source, 0.0);
         }
 
+        let trusted = check_accessibility_permission(false);
+
         match event {
             InputEvent::MouseMove { x_norm, y_norm } => {
                 let pt = to_point(*x_norm, *y_norm);
+                if !trusted {
+                    let _ = CGWarpMouseCursorPosition(pt);
+                    if !source.is_null() {
+                        CFRelease(source);
+                    }
+                    return;
+                }
                 let held = mac_input_state().lock().ok().and_then(|s| s.held_button);
                 let (ev_type, btn) = match held {
                     Some(MouseButton::Left) => (K_CG_EVENT_LEFT_MOUSE_DRAGGED, 0),
@@ -526,6 +536,7 @@ fn inject_macos(event: &InputEvent) {
                     CGEventPost(K_CG_HID_EVENT_TAP, move_ev);
                     CFRelease(move_ev);
                 }
+                std::thread::sleep(std::time::Duration::from_millis(2));
 
                 let (ev_type, btn) = match button {
                     MouseButton::Right => (K_CG_EVENT_RIGHT_MOUSE_DOWN, 1),

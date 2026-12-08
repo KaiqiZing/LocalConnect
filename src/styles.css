@@ -89,6 +89,10 @@
   box-sizing: border-box;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 html,
 body {
   margin: 0;
@@ -270,7 +274,7 @@ body {
 /* Main 3-column desktop workspace */
 .workspace {
   display: grid;
-  grid-template-columns: 290px 1fr 300px;
+  grid-template-columns: 260px 1fr 260px;
   min-height: 0;
 }
 

@@ -488,7 +488,7 @@ fn capture_macos_screencapture_cli_jpeg(
             let resized = img.resize(
                 target_width.max(320),
                 target_height.max(180),
-                image::imageops::FilterType::Triangle,
+                image::imageops::FilterType::Nearest,
             );
             let rgb = resized.to_rgb8();
             let mut encoded = Cursor::new(Vec::with_capacity(96 * 1024));

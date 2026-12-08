@@ -116,6 +116,12 @@ async fn request_os_permissions(state: State<'_, AppState>) -> Result<Permission
 }
 
 #[tauri::command]
+async fn open_os_privacy_settings(state: State<'_, AppState>) -> Result<(), String> {
+    state.node.open_os_privacy_settings();
+    Ok(())
+}
+
+#[tauri::command]
 async fn set_window_fullscreen(window: tauri::WebviewWindow, fullscreen: bool) -> Result<bool, String> {
     window
         .set_fullscreen(fullscreen)
@@ -175,6 +181,7 @@ pub fn run() {
             set_pairing_pin,
             send_remote_input,
             request_os_permissions,
+            open_os_privacy_settings,
             set_window_fullscreen,
         ])
         .run(tauri::generate_context!())
