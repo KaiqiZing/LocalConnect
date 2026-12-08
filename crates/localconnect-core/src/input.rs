@@ -349,6 +349,7 @@ struct MacInputState {
     last_click_x: f64,
     last_click_y: f64,
     click_count: i64,
+    event_seq: i64,
     modifier_flags: u64,
 }
 
@@ -363,6 +364,7 @@ fn mac_input_state() -> &'static std::sync::Mutex<MacInputState> {
             last_click_x: 0.0,
             last_click_y: 0.0,
             click_count: 1,
+            event_seq: 1,
             modifier_flags: 0,
         })
     })
@@ -371,10 +373,12 @@ fn mac_input_state() -> &'static std::sync::Mutex<MacInputState> {
 #[cfg(target_os = "macos")]
 fn inject_macos(event: &InputEvent) {
     // Full macOS CoreGraphics CGEvent injection:
+    // - Uses CGEventSourceCreate(kCGEventSourceStateCombinedSessionState) with 0.0s suppression interval
+    // - Avoids CGWarpMouseCursorPosition before clicks (which triggers macOS's 250ms click suppression!)
     // - Uses CGDisplayBounds (logical points) for exact Retina 2K/4K mapping
+    // - Emits kCGEventMouseMoved before MouseDown so cursor arrives prior to click
     // - Emits kCGEventLeftMouseDragged / RightMouseDragged when dragging
-    // - Tracks kCGMouseEventClickState for native single/double/triple click
-    // - Supports scroll wheel and full keyboard + modifier flags
+    // - Tracks kCGMouseEventNumber & kCGMouseEventClickState for reliable clicks & double-clicks
     use std::ffi::c_void;
 
     #[repr(C)]
@@ -399,6 +403,7 @@ fn inject_macos(event: &InputEvent) {
     }
 
     const K_CG_HID_EVENT_TAP: u32 = 0;
+    const K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION: i32 = 0;
     const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
     const K_CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
     const K_CG_EVENT_RIGHT_MOUSE_DOWN: u32 = 3;
@@ -409,6 +414,7 @@ fn inject_macos(event: &InputEvent) {
     const K_CG_EVENT_OTHER_MOUSE_DOWN: u32 = 25;
     const K_CG_EVENT_OTHER_MOUSE_UP: u32 = 26;
     const K_CG_EVENT_OTHER_MOUSE_DRAGGED: u32 = 27;
+    const K_CG_MOUSE_EVENT_NUMBER: u32 = 0;
     const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
     const K_CG_SCROLL_EVENT_UNIT_PIXEL: u32 = 0;
 
@@ -416,8 +422,8 @@ fn inject_macos(event: &InputEvent) {
     extern "C" {
         fn CGMainDisplayID() -> u32;
         fn CGDisplayBounds(display: u32) -> CGRect;
-        fn CGWarpMouseCursorPosition(new_cursor_position: CGPoint) -> i32;
-        fn CGAssociateMouseAndMouseCursorPosition(connected: i32) -> i32;
+        fn CGEventSourceCreate(state_id: i32) -> *mut c_void;
+        fn CGEventSourceSetLocalEventsSuppressionInterval(source: *mut c_void, seconds: f64);
         fn CGEventCreateMouseEvent(
             source: *const c_void,
             mouse_type: u32,
@@ -459,6 +465,12 @@ fn inject_macos(event: &InputEvent) {
             }
         };
 
+        let source = CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION);
+        if !source.is_null() {
+            // Explicitly disable local event suppression so mouse clicks right after moves are never dropped.
+            CGEventSourceSetLocalEventsSuppressionInterval(source, 0.0);
+        }
+
         match event {
             InputEvent::MouseMove { x_norm, y_norm } => {
                 let pt = to_point(*x_norm, *y_norm);
@@ -469,11 +481,7 @@ fn inject_macos(event: &InputEvent) {
                     Some(_) => (K_CG_EVENT_OTHER_MOUSE_DRAGGED, 2),
                     None => (K_CG_EVENT_MOUSE_MOVED, 0),
                 };
-                if held.is_none() {
-                    let _ = CGWarpMouseCursorPosition(pt);
-                    let _ = CGAssociateMouseAndMouseCursorPosition(1);
-                }
-                let ev = CGEventCreateMouseEvent(std::ptr::null(), ev_type, pt, btn);
+                let ev = CGEventCreateMouseEvent(source as *const c_void, ev_type, pt, btn);
                 if !ev.is_null() {
                     CGEventPost(K_CG_HID_EVENT_TAP, ev);
                     CFRelease(ev);
@@ -485,10 +493,7 @@ fn inject_macos(event: &InputEvent) {
                 y_norm,
             } => {
                 let pt = to_point(*x_norm, *y_norm);
-                let _ = CGWarpMouseCursorPosition(pt);
-                let _ = CGAssociateMouseAndMouseCursorPosition(1);
-
-                let click_count = if let Ok(mut st) = mac_input_state().lock() {
+                let (click_count, event_num) = if let Ok(mut st) = mac_input_state().lock() {
                     st.held_button = Some(*button);
                     let now = std::time::Instant::now();
                     let rapid = st
@@ -501,21 +506,35 @@ fn inject_macos(event: &InputEvent) {
                     } else {
                         st.click_count = 1;
                     }
+                    st.event_seq = st.event_seq.wrapping_add(1);
                     st.last_click_at = Some(now);
                     st.last_click_x = pt.x;
                     st.last_click_y = pt.y;
-                    st.click_count
+                    (st.click_count, st.event_seq)
                 } else {
-                    1
+                    (1, 1)
                 };
+
+                // Move pointer cleanly via MouseMoved first (zero suppression delay), then click!
+                let move_ev = CGEventCreateMouseEvent(
+                    source as *const c_void,
+                    K_CG_EVENT_MOUSE_MOVED,
+                    pt,
+                    0,
+                );
+                if !move_ev.is_null() {
+                    CGEventPost(K_CG_HID_EVENT_TAP, move_ev);
+                    CFRelease(move_ev);
+                }
 
                 let (ev_type, btn) = match button {
                     MouseButton::Right => (K_CG_EVENT_RIGHT_MOUSE_DOWN, 1),
                     MouseButton::Middle => (K_CG_EVENT_OTHER_MOUSE_DOWN, 2),
                     _ => (K_CG_EVENT_LEFT_MOUSE_DOWN, 0),
                 };
-                let ev = CGEventCreateMouseEvent(std::ptr::null(), ev_type, pt, btn);
+                let ev = CGEventCreateMouseEvent(source as *const c_void, ev_type, pt, btn);
                 if !ev.is_null() {
+                    CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_NUMBER, event_num);
                     CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_CLICK_STATE, click_count);
                     CGEventPost(K_CG_HID_EVENT_TAP, ev);
                     CFRelease(ev);
@@ -527,11 +546,11 @@ fn inject_macos(event: &InputEvent) {
                 y_norm,
             } => {
                 let pt = to_point(*x_norm, *y_norm);
-                let click_count = if let Ok(mut st) = mac_input_state().lock() {
+                let (click_count, event_num) = if let Ok(mut st) = mac_input_state().lock() {
                     st.held_button = None;
-                    st.click_count
+                    (st.click_count, st.event_seq)
                 } else {
-                    1
+                    (1, 1)
                 };
 
                 let (ev_type, btn) = match button {
@@ -539,8 +558,9 @@ fn inject_macos(event: &InputEvent) {
                     MouseButton::Middle => (K_CG_EVENT_OTHER_MOUSE_UP, 2),
                     _ => (K_CG_EVENT_LEFT_MOUSE_UP, 0),
                 };
-                let ev = CGEventCreateMouseEvent(std::ptr::null(), ev_type, pt, btn);
+                let ev = CGEventCreateMouseEvent(source as *const c_void, ev_type, pt, btn);
                 if !ev.is_null() {
+                    CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_NUMBER, event_num);
                     CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_CLICK_STATE, click_count);
                     CGEventPost(K_CG_HID_EVENT_TAP, ev);
                     CFRelease(ev);
@@ -550,7 +570,7 @@ fn inject_macos(event: &InputEvent) {
                 let dy = (*delta_y).clamp(-240, 240);
                 let dx = (*delta_x).clamp(-240, 240);
                 let ev = CGEventCreateScrollWheelEvent2(
-                    std::ptr::null(),
+                    source as *const c_void,
                     K_CG_SCROLL_EVENT_UNIT_PIXEL,
                     2,
                     dy,
@@ -573,7 +593,7 @@ fn inject_macos(event: &InputEvent) {
                         .lock()
                         .map(|s| s.modifier_flags)
                         .unwrap_or(0);
-                    let ev = CGEventCreateKeyboardEvent(std::ptr::null(), vk, true);
+                    let ev = CGEventCreateKeyboardEvent(source as *const c_void, vk, true);
                     if !ev.is_null() {
                         if flags != 0 {
                             CGEventSetFlags(ev, flags);
@@ -594,7 +614,7 @@ fn inject_macos(event: &InputEvent) {
                         .lock()
                         .map(|s| s.modifier_flags)
                         .unwrap_or(0);
-                    let ev = CGEventCreateKeyboardEvent(std::ptr::null(), vk, false);
+                    let ev = CGEventCreateKeyboardEvent(source as *const c_void, vk, false);
                     if !ev.is_null() {
                         if flags != 0 {
                             CGEventSetFlags(ev, flags);
@@ -605,6 +625,10 @@ fn inject_macos(event: &InputEvent) {
                 }
             }
             InputEvent::ClipboardSync { .. } => {}
+        }
+
+        if !source.is_null() {
+            CFRelease(source);
         }
     }
 }

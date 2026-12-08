@@ -170,6 +170,23 @@ pub fn capture_screen_jpeg(
     generate_synthetic_frame(target_width, target_height, jpeg_quality, seq)
 }
 
+fn fit_dimensions_preserving_aspect(
+    src_w: usize,
+    src_h: usize,
+    max_w: usize,
+    max_h: usize,
+) -> (usize, usize) {
+    if src_w == 0 || src_h == 0 {
+        return (1280, 720);
+    }
+    let scale = (max_w as f64 / src_w as f64)
+        .min(max_h as f64 / src_h as f64)
+        .min(1.0);
+    let w = (((src_w as f64 * scale).round() as usize).max(320)) & !1;
+    let h = (((src_h as f64 * scale).round() as usize).max(180)) & !1;
+    (w.max(320), h.max(180))
+}
+
 #[cfg(target_os = "windows")]
 fn capture_windows_gdi_jpeg(
     target_width: u32,
@@ -192,8 +209,14 @@ fn capture_windows_gdi_jpeg(
             return None;
         }
 
-        let dst_w = target_width.min(src_w as u32).max(320) as i32;
-        let dst_h = target_height.min(src_h as u32).max(180) as i32;
+        let (fit_w, fit_h) = fit_dimensions_preserving_aspect(
+            src_w as usize,
+            src_h as usize,
+            target_width.max(320) as usize,
+            target_height.max(180) as usize,
+        );
+        let dst_w = fit_w as i32;
+        let dst_h = fit_h as i32;
 
         let hdc_screen = GetDC(std::ptr::null_mut());
         if hdc_screen.is_null() {
@@ -377,9 +400,13 @@ fn capture_macos_coregraphics_jpeg(
         let result = if !data_ptr.is_null() && data_len >= src_h * bytes_per_row {
             let raw = std::slice::from_raw_parts(data_ptr, data_len);
 
-            // Preserve aspect ratio while clamping to negotiated target resolution.
-            let dst_w = (target_width as usize).min(src_w).max(320);
-            let dst_h = (target_height as usize).min(src_h).max(180);
+            // Preserve exact source aspect ratio (e.g. macOS 16:10 Retina) within negotiated bounds.
+            let (dst_w, dst_h) = fit_dimensions_preserving_aspect(
+                src_w,
+                src_h,
+                target_width.max(320) as usize,
+                target_height.max(180) as usize,
+            );
             let mut rgb = Vec::with_capacity(dst_w * dst_h * 3);
 
             // Fast nearest-neighbor / stride sampling from BGRA (macOS CGImage default 32-bit little-endian).

@@ -588,6 +588,14 @@ async function handleConnect(overrideAddr?: string): Promise<void> {
 
 async function pushDisplayNegotiation(): Promise<void> {
   if (!model.status?.connected) return;
+  const container = document.getElementById("canvas-container");
+  if (container && container.clientWidth >= 200 && container.clientHeight >= 120) {
+    model.lastViewport = {
+      width: Math.round(container.clientWidth),
+      height: Math.round(container.clientHeight),
+      dpr: window.devicePixelRatio || 1,
+    };
+  }
   const negotiation: DisplayNegotiation = {
     mode: model.resolutionMode,
     viewport_width: model.lastViewport.width,
