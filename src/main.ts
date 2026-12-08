@@ -23,6 +23,8 @@ interface AppModel {
   gpuPreference: GpuPreference;
   resolutionMode: ResolutionMode;
   useHardwareMaxHz: boolean;
+  isFullscreen: boolean;
+  dblClickFullscreen: boolean;
   lastViewport: { width: number; height: number; dpr: number };
   toast: string | null;
 }
@@ -36,6 +38,8 @@ const model: AppModel = {
   gpuPreference: "auto",
   resolutionMode: "adaptive",
   useHardwareMaxHz: true,
+  isFullscreen: false,
+  dblClickFullscreen: true,
   lastViewport: { width: 1920, height: 1080, dpr: window.devicePixelRatio || 1 },
   toast: null,
 };
@@ -128,6 +132,17 @@ function renderShell(): void {
 
     <main class="workspace">
       <aside class="panel panel-left scroller">
+        <section class="perm-alert" id="macos-perm-card" hidden>
+          <div class="row">
+            <strong>需要系统隐私授权</strong>
+            <span class="badge warn" id="perm-status-badge">待授权</span>
+          </div>
+          <div id="perm-status-detail" class="peer-meta">
+            macOS 需开启「屏幕录制」与「辅助功能」权限，才能传输画面与接收鼠标点击控制。
+          </div>
+          <button type="button" class="btn primary" id="request-perm-btn">请求系统授权</button>
+        </section>
+
         <section class="card">
           <h2 class="card-title">
             <span>本机服务端 (Host)</span>
@@ -174,19 +189,27 @@ function renderShell(): void {
         </section>
       </aside>
 
-      <section class="stage-wrap" aria-label="远程桌面画布">
-        <div class="stage-banner">
+      <section class="stage-wrap" id="stage-wrap" aria-label="远程桌面画布">
+        <div class="stage-banner" id="stage-banner" title="双击可切换全屏 / 还原">
           <span id="stage-role-text">未连接 — 启动本机服务端或连接局域网设备即可开始双向控制</span>
-          <span class="mono" id="stage-stream-meta">0×0 @ 0Hz · Ctrl+Alt+S 快捷切换控制权</span>
+          <div class="stage-banner-actions">
+            <span class="mono" id="stage-stream-meta">0×0 @ 0Hz · 双击画布全屏</span>
+            <label class="checkbox-wrap" for="dblclick-fs-toggle" title="关闭后双击将直接作为远程双击事件发送">
+              <input type="checkbox" id="dblclick-fs-toggle" checked />
+              <span>双击全屏</span>
+            </label>
+            <button type="button" class="btn" id="toggle-fullscreen-btn" style="padding:0.2rem 0.55rem;font-size:0.74rem;">
+              全屏
+            </button>
+          </div>
         </div>
-        <div class="canvas-container">
+        <div class="canvas-container" id="canvas-container">
           <canvas id="remote-canvas" class="remote-canvas" tabindex="0"></canvas>
           <div class="stage-placeholder" id="stage-placeholder">
             <h2>LocalConnect 跨平台双向远程控制</h2>
             <p>
-              支持 Windows / macOS / Linux 局域网低延迟直连。连接后可一键切换
-              <strong>客户端控制服务端</strong>、<strong>服务端控制客户端</strong> 或
-              <strong>双向协作</strong>；默认自适应分辨率并自动匹配 macOS 2K/4K 与硬件最高刷新率。
+              支持 Windows / macOS / Linux 局域网低延迟直连，支持鼠标移动/点击/拖拽/滚轮与键盘双向控制；
+              <strong>双击显示区域</strong>或按 <strong>F11</strong> 可随时切换全屏最大化显示。
             </p>
           </div>
         </div>
@@ -339,6 +362,20 @@ function updateUI(): void {
         ? `ffmpeg ${snap.ffmpeg_hw_preview_cmd.join(" ")}`
         : "当前未检测到系统 FFmpeg 硬件编码器，已自动启用纯 Rust 轻量级低延迟帧通道 (<=20% CPU)。";
     }
+
+    const permCard = document.getElementById("macos-perm-card");
+    const permDetail = document.getElementById("perm-status-detail");
+    if (permCard && permDetail && snap.permissions) {
+      const missingScreen = !snap.permissions.screen_recording_granted;
+      const missingAx = !snap.permissions.accessibility_granted;
+      permCard.hidden = !(missingScreen || missingAx);
+      if (missingScreen || missingAx) {
+        const items: string[] = [];
+        if (missingScreen) items.push("屏幕录制（显示本机画面）");
+        if (missingAx) items.push("辅助功能（允许对方鼠标/键盘控制）");
+        permDetail.textContent = `缺少权限：${items.join("、")}。授权后请重启 LocalConnect 生效。`;
+      }
+    }
   }
 
   const transportBadge = document.getElementById("transport-badge");
@@ -403,7 +440,19 @@ function updateUI(): void {
 
     if (streamMeta) {
       const renderFps = canvasCtrl?.currentRenderFps || st.negotiated_fps;
-      streamMeta.textContent = `${st.negotiated_width}×${st.negotiated_height} @ ${renderFps}Hz (目标 ${st.negotiated_fps}Hz) · Ctrl+Alt+S 双向切换`;
+      streamMeta.textContent = `${st.negotiated_width}×${st.negotiated_height} @ ${renderFps}Hz · ${
+        model.isFullscreen ? "双击/Esc 退出全屏" : "双击画布全屏"
+      }`;
+    }
+
+    const fsBtn = document.getElementById("toggle-fullscreen-btn");
+    if (fsBtn) {
+      fsBtn.textContent = model.isFullscreen ? "退出全屏" : "全屏";
+    }
+
+    const appEl = document.getElementById("app");
+    if (appEl) {
+      appEl.classList.toggle("is-stage-fullscreen", model.isFullscreen);
     }
 
     if (placeholder) {
@@ -539,13 +588,38 @@ async function pushDisplayNegotiation(): Promise<void> {
   }
 }
 
+async function setStageFullscreen(enable: boolean): Promise<void> {
+  model.isFullscreen = enable;
+  const appEl = document.getElementById("app");
+  if (appEl) {
+    appEl.classList.toggle("is-stage-fullscreen", enable);
+  }
+  try {
+    await backend.setWindowFullscreen(enable);
+  } catch {
+    // Even if OS native fullscreen is unavailable, CSS full-viewport mode remains active.
+  }
+  updateUI();
+  if (model.resolutionMode === "adaptive" && model.status?.connected) {
+    window.setTimeout(() => {
+      void pushDisplayNegotiation();
+    }, 200);
+  }
+}
+
 function wireEvents(): void {
   const canvas = document.getElementById("remote-canvas") as HTMLCanvasElement | null;
   if (canvas) {
     canvasCtrl = new RemoteCanvasController(canvas, {
       canSendInput: () => Boolean(model.status?.connected && model.status.local_can_control_remote),
+      doubleClickTogglesFullscreen: () => model.dblClickFullscreen,
+      onDoubleClickViewport: () => {
+        void setStageFullscreen(!model.isFullscreen);
+      },
       onInput: (ev) => {
-        void backend.sendInput(ev);
+        void backend.sendInput(ev).catch((err) => {
+          console.error("sendInput failed:", err);
+        });
       },
       onViewportResized: (width, height, dpr) => {
         model.lastViewport = { width, height, dpr };
@@ -555,6 +629,34 @@ function wireEvents(): void {
       },
     });
   }
+
+  // Double-click banner or click button to toggle Fullscreen / Maximize
+  document.getElementById("stage-banner")?.addEventListener("dblclick", () => {
+    void setStageFullscreen(!model.isFullscreen);
+  });
+
+  document.getElementById("toggle-fullscreen-btn")?.addEventListener("click", () => {
+    void setStageFullscreen(!model.isFullscreen);
+  });
+
+  const dblFsToggle = document.getElementById("dblclick-fs-toggle") as HTMLInputElement | null;
+  dblFsToggle?.addEventListener("change", () => {
+    model.dblClickFullscreen = dblFsToggle.checked;
+  });
+
+  // macOS privacy permissions button
+  document.getElementById("request-perm-btn")?.addEventListener("click", async () => {
+    try {
+      const perms = await backend.requestOsPermissions();
+      if (model.snapshot) {
+        model.snapshot.permissions = perms;
+      }
+      updateUI();
+      showToast("已弹出系统授权提示，请在系统设置中勾选 LocalConnect 后重启应用");
+    } catch (err) {
+      showToast(`请求授权失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  });
 
   // Host listen toggle
   document.getElementById("toggle-host-btn")?.addEventListener("click", async () => {
@@ -616,8 +718,18 @@ function wireEvents(): void {
     });
   });
 
-  // Global hotkey Ctrl+Alt+S to instantaneously flip bidirectional control
+  // Global hotkeys: Ctrl+Alt+S (bidirectional swap), F11 (toggle fullscreen), Esc (exit fullscreen)
   window.addEventListener("keydown", async (e) => {
+    if (e.code === "F11") {
+      e.preventDefault();
+      await setStageFullscreen(!model.isFullscreen);
+      return;
+    }
+    if (e.code === "Escape" && model.isFullscreen) {
+      e.preventDefault();
+      await setStageFullscreen(false);
+      return;
+    }
     if (e.ctrlKey && e.altKey && e.code === "KeyS" && model.status?.connected) {
       e.preventDefault();
       const next: ControlDirection =

@@ -445,6 +445,59 @@ body {
   border-bottom: 1px solid #1e2d48;
   color: #e6eefc;
   font-size: 0.78rem;
+  user-select: none;
+}
+
+.stage-banner-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+/* Fullscreen / Maximized Viewport Mode (triggered by double-clicking display box or F11) */
+#app.is-stage-fullscreen {
+  grid-template-rows: 1fr;
+}
+
+#app.is-stage-fullscreen .topbar,
+#app.is-stage-fullscreen .panel-left,
+#app.is-stage-fullscreen .panel-right {
+  display: none;
+}
+
+#app.is-stage-fullscreen .workspace {
+  grid-template-columns: 1fr;
+  height: 100vh;
+}
+
+#app.is-stage-fullscreen .stage-banner {
+  position: fixed;
+  top: 0.55rem;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 30;
+  border: 1px solid #30456b;
+  border-radius: 999px;
+  background: rgba(16, 24, 40, 0.82);
+  backdrop-filter: blur(8px);
+  padding: 0.32rem 0.85rem;
+  opacity: 0.25;
+  transition: opacity 0.18s ease;
+}
+
+#app.is-stage-fullscreen .stage-banner:hover {
+  opacity: 1;
+}
+
+.perm-alert {
+  border: 1px solid var(--warn);
+  background: var(--bg-elevated);
+  border-radius: 10px;
+  padding: 0.65rem 0.75rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  font-size: 0.76rem;
 }
 
 .canvas-container {

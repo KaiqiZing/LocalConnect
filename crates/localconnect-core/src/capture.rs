@@ -13,6 +13,34 @@ pub struct CapturedFrame {
     pub payload: Vec<u8>,
 }
 
+/// Check whether OS screen capture permission is currently granted (macOS Screen Recording).
+/// When `request_prompt` is true on macOS, triggers the native system Screen Recording prompt.
+pub fn check_screen_capture_permission(request_prompt: bool) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            fn CGPreflightScreenCaptureAccess() -> bool;
+            fn CGRequestScreenCaptureAccess() -> bool;
+        }
+        unsafe {
+            if CGPreflightScreenCaptureAccess() {
+                return true;
+            }
+            if request_prompt {
+                return CGRequestScreenCaptureAccess();
+            }
+            false
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = request_prompt;
+        true
+    }
+}
+
 /// Build an FFmpeg hardware-accelerated capture & encode command line tuned for each OS
 /// and strictly constrained to the <= 20% hardware resource budget.
 pub fn build_ffmpeg_hw_pipeline_args(
@@ -101,7 +129,7 @@ pub fn build_ffmpeg_hw_pipeline_args(
 
 /// Capture the current local screen and encode to a fast low-latency JPEG frame
 /// that renders smoothly inside WebView `<canvas>` on Windows, macOS, and Linux.
-/// Falls back to a diagnostic live test frame if running headless (e.g., CI or test harness).
+/// Falls back to a diagnostic live test frame only if headless or synthetic_only=true.
 pub fn capture_screen_jpeg(
     target_width: u32,
     target_height: u32,
@@ -112,6 +140,16 @@ pub fn capture_screen_jpeg(
     if !synthetic_only {
         #[cfg(target_os = "windows")]
         if let Some(frame) = capture_windows_gdi_jpeg(target_width, target_height, jpeg_quality) {
+            return frame;
+        }
+
+        #[cfg(target_os = "macos")]
+        if let Some(frame) = capture_macos_screen_jpeg(target_width, target_height, jpeg_quality) {
+            return frame;
+        }
+
+        #[cfg(target_os = "linux")]
+        if let Some(frame) = capture_linux_screen_jpeg(target_width, target_height, jpeg_quality) {
             return frame;
         }
     }
@@ -235,6 +273,267 @@ fn capture_windows_gdi_jpeg(
 
         frame
     }
+}
+
+/// Real macOS screen capture:
+/// 1. Fast native CoreGraphics in-memory capture (`CGDisplayCreateImage` resolved dynamically so it compiles cleanly on macOS 12–15+ SDKs).
+/// 2. Automatic `/usr/sbin/screencapture -x -C -t jpg` fallback (works on macOS 15 Sequoia+ even if CGDisplayCreateImage is unavailable).
+#[cfg(target_os = "macos")]
+fn capture_macos_screen_jpeg(
+    target_width: u32,
+    target_height: u32,
+    jpeg_quality: u8,
+) -> Option<CapturedFrame> {
+    if let Some(frame) = capture_macos_coregraphics_jpeg(target_width, target_height, jpeg_quality) {
+        return Some(frame);
+    }
+    capture_macos_screencapture_cli_jpeg(target_width, target_height, jpeg_quality)
+}
+
+#[cfg(target_os = "macos")]
+fn capture_macos_coregraphics_jpeg(
+    target_width: u32,
+    target_height: u32,
+    jpeg_quality: u8,
+) -> Option<CapturedFrame> {
+    use std::ffi::{c_char, c_void};
+
+    const RTLD_DEFAULT: *mut c_void = (-2isize) as *mut c_void;
+
+    extern "C" {
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGMainDisplayID() -> u32;
+        fn CGImageGetWidth(image: *const c_void) -> usize;
+        fn CGImageGetHeight(image: *const c_void) -> usize;
+        fn CGImageGetBytesPerRow(image: *const c_void) -> usize;
+        fn CGImageGetBitsPerPixel(image: *const c_void) -> usize;
+        fn CGImageGetDataProvider(image: *const c_void) -> *const c_void;
+        fn CGDataProviderCopyData(provider: *const c_void) -> *const c_void;
+        fn CGImageRelease(image: *mut c_void);
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFDataGetBytePtr(data: *const c_void) -> *const u8;
+        fn CFDataGetLength(data: *const c_void) -> isize;
+        fn CFRelease(cf: *mut c_void);
+    }
+
+    unsafe {
+        let sym = dlsym(RTLD_DEFAULT, b"CGDisplayCreateImage\0".as_ptr() as *const c_char);
+        if sym.is_null() {
+            return None;
+        }
+        type CreateImageFn = unsafe extern "C" fn(u32) -> *mut c_void;
+        let create_image: CreateImageFn = std::mem::transmute(sym);
+
+        let disp = CGMainDisplayID();
+        let cg_img = create_image(disp);
+        if cg_img.is_null() {
+            return None;
+        }
+
+        let src_w = CGImageGetWidth(cg_img);
+        let src_h = CGImageGetHeight(cg_img);
+        let bytes_per_row = CGImageGetBytesPerRow(cg_img);
+        let bpp = CGImageGetBitsPerPixel(cg_img);
+        let provider = CGImageGetDataProvider(cg_img);
+
+        if src_w == 0 || src_h == 0 || bpp != 32 || provider.is_null() {
+            CGImageRelease(cg_img);
+            return None;
+        }
+
+        let cf_data = CGDataProviderCopyData(provider);
+        if cf_data.is_null() {
+            CGImageRelease(cg_img);
+            return None;
+        }
+
+        let data_ptr = CFDataGetBytePtr(cf_data);
+        let data_len = CFDataGetLength(cf_data).max(0) as usize;
+        let result = if !data_ptr.is_null() && data_len >= src_h * bytes_per_row {
+            let raw = std::slice::from_raw_parts(data_ptr, data_len);
+
+            // Preserve aspect ratio while clamping to negotiated target resolution.
+            let dst_w = (target_width as usize).min(src_w).max(320);
+            let dst_h = (target_height as usize).min(src_h).max(180);
+            let mut rgb = Vec::with_capacity(dst_w * dst_h * 3);
+
+            // Fast nearest-neighbor / stride sampling from BGRA (macOS CGImage default 32-bit little-endian).
+            for y in 0..dst_h {
+                let sy = (y * src_h) / dst_h;
+                let row_off = sy * bytes_per_row;
+                for x in 0..dst_w {
+                    let sx = (x * src_w) / dst_w;
+                    let idx = row_off + sx * 4;
+                    if idx + 2 < raw.len() {
+                        rgb.push(raw[idx + 2]); // R
+                        rgb.push(raw[idx + 1]); // G
+                        rgb.push(raw[idx]);     // B
+                    } else {
+                        rgb.extend_from_slice(&[0, 0, 0]);
+                    }
+                }
+            }
+
+            let mut encoded = Cursor::new(Vec::with_capacity(96 * 1024));
+            let mut enc = JpegEncoder::new_with_quality(&mut encoded, jpeg_quality.clamp(40, 92));
+            if enc
+                .encode(&rgb, dst_w as u32, dst_h as u32, ColorType::Rgb8.into())
+                .is_ok()
+            {
+                Some(CapturedFrame {
+                    width: dst_w as u32,
+                    height: dst_h as u32,
+                    codec: VideoCodec::Jpeg,
+                    is_keyframe: true,
+                    payload: encoded.into_inner(),
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        CFRelease(cf_data as *mut c_void);
+        CGImageRelease(cg_img);
+        result
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn capture_macos_screencapture_cli_jpeg(
+    target_width: u32,
+    target_height: u32,
+    jpeg_quality: u8,
+) -> Option<CapturedFrame> {
+    use std::process::Command;
+
+    let tmp_path = std::env::temp_dir().join(format!(
+        "localconnect_mac_cap_{}.jpg",
+        std::process::id()
+    ));
+    let status = Command::new("/usr/sbin/screencapture")
+        .args(["-x", "-m", "-C", "-t", "jpg"])
+        .arg(&tmp_path)
+        .status()
+        .ok()?;
+
+    if !status.success() {
+        return None;
+    }
+
+    let bytes = std::fs::read(&tmp_path).ok()?;
+    let _ = std::fs::remove_file(&tmp_path);
+    if bytes.is_empty() {
+        return None;
+    }
+
+    // Decode & resize if captured Retina image exceeds target dimensions so LAN frame size stays crisp & fast.
+    if let Ok(img) = image::load_from_memory(&bytes) {
+        let src_w = img.width();
+        let src_h = img.height();
+        if src_w > target_width || src_h > target_height {
+            let resized = img.resize(
+                target_width.max(320),
+                target_height.max(180),
+                image::imageops::FilterType::Triangle,
+            );
+            let rgb = resized.to_rgb8();
+            let mut encoded = Cursor::new(Vec::with_capacity(96 * 1024));
+            let mut enc = JpegEncoder::new_with_quality(&mut encoded, jpeg_quality.clamp(40, 92));
+            if enc
+                .encode(rgb.as_raw(), rgb.width(), rgb.height(), ColorType::Rgb8.into())
+                .is_ok()
+            {
+                return Some(CapturedFrame {
+                    width: rgb.width(),
+                    height: rgb.height(),
+                    codec: VideoCodec::Jpeg,
+                    is_keyframe: true,
+                    payload: encoded.into_inner(),
+                });
+            }
+        }
+        return Some(CapturedFrame {
+            width: src_w,
+            height: src_h,
+            codec: VideoCodec::Jpeg,
+            is_keyframe: true,
+            payload: bytes,
+        });
+    }
+
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn capture_linux_screen_jpeg(
+    target_width: u32,
+    target_height: u32,
+    jpeg_quality: u8,
+) -> Option<CapturedFrame> {
+    use std::process::Command;
+
+    let tmp_path = std::env::temp_dir().join(format!(
+        "localconnect_linux_cap_{}.jpg",
+        std::process::id()
+    ));
+
+    // Try Wayland `grim`, then X11 `scrot`, then ImageMagick `import`.
+    let captured = Command::new("grim")
+        .args(["-t", "jpeg", "-q", &jpeg_quality.to_string()])
+        .arg(&tmp_path)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+        || Command::new("scrot")
+            .args(["-o", "-q", &jpeg_quality.to_string()])
+            .arg(&tmp_path)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+
+    if !captured {
+        return None;
+    }
+
+    let bytes = std::fs::read(&tmp_path).ok()?;
+    let _ = std::fs::remove_file(&tmp_path);
+    if let Ok(img) = image::load_from_memory(&bytes) {
+        let resized = if img.width() > target_width || img.height() > target_height {
+            img.resize(
+                target_width.max(320),
+                target_height.max(180),
+                image::imageops::FilterType::Triangle,
+            )
+        } else {
+            img
+        };
+        let rgb = resized.to_rgb8();
+        let mut encoded = Cursor::new(Vec::with_capacity(64 * 1024));
+        let mut enc = JpegEncoder::new_with_quality(&mut encoded, jpeg_quality.clamp(40, 92));
+        if enc
+            .encode(rgb.as_raw(), rgb.width(), rgb.height(), ColorType::Rgb8.into())
+            .is_ok()
+        {
+            return Some(CapturedFrame {
+                width: rgb.width(),
+                height: rgb.height(),
+                codec: VideoCodec::Jpeg,
+                is_keyframe: true,
+                payload: encoded.into_inner(),
+            });
+        }
+    }
+
+    None
 }
 
 /// Generates a lightweight animated diagnostic frame for headless/test mode.

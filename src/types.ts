@@ -100,6 +100,11 @@ export interface LocalInterfaceInfo {
   is_loopback: boolean;
 }
 
+export interface PermissionStatus {
+  screen_recording_granted: boolean;
+  accessibility_granted: boolean;
+}
+
 export interface LocalSystemSnapshot {
   peer_id: string;
   hostname: string;
@@ -112,6 +117,7 @@ export interface LocalSystemSnapshot {
   available_hw_encoders: string[];
   active_hw_profile: SelectedHwProfile;
   ffmpeg_hw_preview_cmd: string[] | null;
+  permissions: PermissionStatus;
   telemetry: ResourceTelemetry;
 }
 

@@ -23,6 +23,6 @@ pub use resource_guard::{
     HardwareBudget, QualityEnvelope, ResourceGuard, ResourceSample, MAX_HARDWARE_RATIO,
 };
 pub use session::{
-    LocalSystemSnapshot, PeerNode, PeerNodeConfig, SessionError, SessionEvent, SessionStatus,
-    UiFrameEvent,
+    LocalSystemSnapshot, PeerNode, PeerNodeConfig, PermissionStatus, SessionError, SessionEvent,
+    SessionStatus, UiFrameEvent,
 };

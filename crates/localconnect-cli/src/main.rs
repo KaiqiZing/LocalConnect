@@ -80,6 +80,7 @@ enum BridgeCommand {
     SendInput {
         event: InputEvent,
     },
+    RequestOsPermissions,
 }
 
 #[derive(Debug, Serialize)]
@@ -281,6 +282,10 @@ async fn handle_bridge_cmd(node: &Arc<PeerNode>, req: BridgeRequestEnvelope) -> 
             .await
             .map(|_| serde_json::json!({ "sent": true }))
             .map_err(|e| e.to_string()),
+        BridgeCommand::RequestOsPermissions => {
+            let perms = node.request_os_permissions();
+            Ok(serde_json::to_value(perms).unwrap())
+        }
     };
 
     match res {

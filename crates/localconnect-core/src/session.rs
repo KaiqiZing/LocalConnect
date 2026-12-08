@@ -1,11 +1,13 @@
-use crate::capture::{build_ffmpeg_hw_pipeline_args, capture_screen_jpeg};
+use crate::capture::{
+    build_ffmpeg_hw_pipeline_args, capture_screen_jpeg, check_screen_capture_permission,
+};
 use crate::discovery::{DiscoveredPeer, LanDiscoveryService};
 use crate::display::{detect_displays, negotiate_display};
 use crate::hw_accel::{
     detect_gpu_adapters, probe_ffmpeg_encoders, select_hw_profile, GpuAdapterInfo,
     SelectedHwProfile,
 };
-use crate::input::InputInjector;
+use crate::input::{check_accessibility_permission, InputInjector};
 use crate::network::{
     bind_lan_tcp_listener, connect_lan_tcp, is_same_lan_subnet, list_local_ipv4_interfaces,
     primary_lan_ip, tune_lan_tcp_stream, LanQualityMonitor, LocalInterfaceInfo,
@@ -42,6 +44,12 @@ pub enum SessionError {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PermissionStatus {
+    pub screen_recording_granted: bool,
+    pub accessibility_granted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalSystemSnapshot {
     pub peer_id: String,
     pub hostname: String,
@@ -54,6 +62,7 @@ pub struct LocalSystemSnapshot {
     pub available_hw_encoders: Vec<String>,
     pub active_hw_profile: SelectedHwProfile,
     pub ffmpeg_hw_preview_cmd: Option<Vec<String>>,
+    pub permissions: PermissionStatus,
     pub telemetry: ResourceTelemetry,
 }
 
@@ -142,7 +151,8 @@ impl Default for PeerNodeConfig {
 }
 
 struct ActiveConnection {
-    tx: mpsc::Sender<WirePacket>,
+    control_tx: mpsc::Sender<WirePacket>,
+    video_tx: mpsc::Sender<WirePacket>,
     stop: Arc<AtomicBool>,
 }
 
@@ -271,7 +281,19 @@ impl PeerNode {
             available_hw_encoders: self.available_encoders.clone(),
             active_hw_profile: profile,
             ffmpeg_hw_preview_cmd: preview_cmd,
+            permissions: PermissionStatus {
+                screen_recording_granted: check_screen_capture_permission(false),
+                accessibility_granted: check_accessibility_permission(false),
+            },
             telemetry,
+        }
+    }
+
+    /// Trigger OS-native privacy permission prompts (macOS Screen Recording & Accessibility).
+    pub fn request_os_permissions(&self) -> PermissionStatus {
+        PermissionStatus {
+            screen_recording_granted: check_screen_capture_permission(true),
+            accessibility_granted: check_accessibility_permission(true),
         }
     }
 
@@ -358,6 +380,13 @@ impl PeerNode {
     pub async fn start_host(self: &Arc<Self>, port: u16, pin: Option<String>) -> Result<u16, SessionError> {
         if let Some(p) = pin {
             self.set_pairing_pin(p).await;
+        }
+        let should_prompt_perms = {
+            let cfg = self.config.read().await;
+            !cfg.synthetic_capture && !cfg.dry_run_input
+        };
+        if should_prompt_perms {
+            let _ = self.request_os_permissions();
         }
         self.stop_host().await;
 
@@ -580,7 +609,9 @@ impl PeerNode {
         same_subnet: bool,
     ) {
         let stop = Arc::new(AtomicBool::new(false));
-        let (tx, mut rx) = mpsc::channel::<WirePacket>(16);
+        // Priority split: control/input packets ALWAYS bypass video frames so clicks & keys are never dropped.
+        let (control_tx, mut control_rx) = mpsc::channel::<WirePacket>(256);
+        let (video_tx, mut video_rx) = mpsc::channel::<WirePacket>(2);
 
         {
             let mut mon = self.lan_monitor.lock().await;
@@ -612,18 +643,24 @@ impl PeerNode {
         {
             let mut conn = self.connection.lock().await;
             *conn = Some(ActiveConnection {
-                tx: tx.clone(),
+                control_tx: control_tx.clone(),
+                video_tx: video_tx.clone(),
                 stop: Arc::clone(&stop),
             });
         }
 
         let (mut reader, mut writer) = stream.into_split();
 
-        // Task A: Outbound packet writer
+        // Task A: Biased priority outbound writer (Control/Input always precedes Video)
         let stop_writer = Arc::clone(&stop);
         tokio::spawn(async move {
             while !stop_writer.load(Ordering::SeqCst) {
-                match rx.recv().await {
+                let next_pkt = tokio::select! {
+                    biased;
+                    pkt = control_rx.recv() => pkt,
+                    pkt = video_rx.recv() => pkt,
+                };
+                match next_pkt {
                     Some(pkt) => {
                         if write_packet(&mut writer, &pkt).await.is_err() {
                             stop_writer.store(true, Ordering::SeqCst);
@@ -638,7 +675,7 @@ impl PeerNode {
         // Task B: Inbound packet reader & bidirectional dispatcher
         let node_r = Arc::clone(self);
         let stop_reader = Arc::clone(&stop);
-        let tx_for_reader = tx.clone();
+        let tx_for_reader = control_tx.clone();
         tokio::spawn(async move {
             while !stop_reader.load(Ordering::SeqCst) {
                 match read_packet(&mut reader).await {
@@ -671,7 +708,8 @@ impl PeerNode {
         // Task C: Adaptive Bidirectional Capture + <=20% Resource Guard + LAN Ping Loop
         let node_s = Arc::clone(self);
         let stop_stream = Arc::clone(&stop);
-        let tx_stream = tx;
+        let ctrl_stream = control_tx;
+        let vid_stream = video_tx;
         tokio::spawn(async move {
             let mut seq: u64 = 0;
             let mut ping_seq: u64 = 0;
@@ -689,7 +727,7 @@ impl PeerNode {
                 if last_ping.elapsed() >= Duration::from_secs(1) {
                     last_ping = tokio::time::Instant::now();
                     ping_seq += 1;
-                    let _ = tx_stream.try_send(WirePacket::Control(ControlMessage::Ping {
+                    let _ = ctrl_stream.try_send(WirePacket::Control(ControlMessage::Ping {
                         seq: ping_seq,
                         sent_at_us: now_micros(),
                     }));
@@ -706,7 +744,7 @@ impl PeerNode {
                         let mut g = node_s.guard.lock().await;
                         g.build_telemetry(rtt, same)
                     };
-                    let _ = tx_stream
+                    let _ = ctrl_stream
                         .try_send(WirePacket::Control(ControlMessage::Telemetry(tel.clone())));
                     let remote = node_s.remote_telemetry.read().await.clone();
                     let _ = node_s.events_tx.send(SessionEvent::TelemetryUpdated {
@@ -732,8 +770,9 @@ impl PeerNode {
                     .await;
 
                     if let Ok(frame) = captured {
-                        // Drop-on-backpressure via try_send so LAN queue never builds latency!
-                        let _ = tx_stream.try_send(WirePacket::Video(VideoFramePacket {
+                        // Drop-on-backpressure via dedicated 2-slot video_tx so LAN queue never builds latency
+                        // AND never blocks control/mouse packets!
+                        let _ = vid_stream.try_send(WirePacket::Video(VideoFramePacket {
                             seq,
                             timestamp_us: now_micros(),
                             width: frame.width,
@@ -907,7 +946,7 @@ impl PeerNode {
     ) -> Result<SessionStatus, SessionError> {
         let tx = {
             let guard = self.connection.lock().await;
-            guard.as_ref().map(|c| c.tx.clone())
+            guard.as_ref().map(|c| c.control_tx.clone())
         }
         .ok_or(SessionError::NotConnected)?;
 
@@ -931,7 +970,7 @@ impl PeerNode {
     ) -> Result<(), SessionError> {
         let tx = {
             let guard = self.connection.lock().await;
-            guard.as_ref().map(|c| c.tx.clone())
+            guard.as_ref().map(|c| c.control_tx.clone())
         }
         .ok_or(SessionError::NotConnected)?;
 
@@ -942,6 +981,7 @@ impl PeerNode {
     }
 
     /// Send mouse/keyboard/wheel/clipboard input to the remote peer when local peer holds control.
+    /// Clicks, wheel, and key events use guaranteed delivery on the high-priority control lane.
     pub async fn send_input(&self, event: InputEvent) -> Result<(), SessionError> {
         let can_control = self.status.read().await.local_can_control_remote;
         if !can_control {
@@ -949,11 +989,17 @@ impl PeerNode {
         }
         let tx = {
             let guard = self.connection.lock().await;
-            guard.as_ref().map(|c| c.tx.clone())
+            guard.as_ref().map(|c| c.control_tx.clone())
         }
         .ok_or(SessionError::NotConnected)?;
 
-        let _ = tx.try_send(WirePacket::Control(ControlMessage::Input(event)));
+        let is_move = matches!(event, InputEvent::MouseMove { .. });
+        let pkt = WirePacket::Control(ControlMessage::Input(event));
+        if is_move {
+            let _ = tx.try_send(pkt);
+        } else {
+            tx.send(pkt).await.map_err(|_| SessionError::NotConnected)?;
+        }
         Ok(())
     }
 
@@ -963,9 +1009,10 @@ impl PeerNode {
 
     async fn disconnect_active_only(&self) {
         if let Some(conn) = self.connection.lock().await.take() {
-            let _ = conn.tx.try_send(WirePacket::Control(ControlMessage::Disconnect {
+            let _ = conn.control_tx.try_send(WirePacket::Control(ControlMessage::Disconnect {
                 reason: "user disconnected".into(),
             }));
+            let _ = &conn.video_tx;
             conn.stop.store(true, Ordering::SeqCst);
         }
         self.mark_disconnected().await;

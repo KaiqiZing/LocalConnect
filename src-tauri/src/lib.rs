@@ -1,6 +1,7 @@
 use localconnect_core::{
     ControlDirection, DiscoveredPeer, DisplayNegotiation, GpuPreference, InputEvent,
-    LocalSystemSnapshot, PeerNode, PeerNodeConfig, SessionEvent, SessionStatus, DEFAULT_PORT,
+    LocalSystemSnapshot, PeerNode, PeerNodeConfig, PermissionStatus, SessionEvent, SessionStatus,
+    DEFAULT_PORT,
 };
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -109,6 +110,19 @@ async fn send_remote_input(state: State<'_, AppState>, event: InputEvent) -> Res
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+async fn request_os_permissions(state: State<'_, AppState>) -> Result<PermissionStatus, String> {
+    Ok(state.node.request_os_permissions())
+}
+
+#[tauri::command]
+async fn set_window_fullscreen(window: tauri::WebviewWindow, fullscreen: bool) -> Result<bool, String> {
+    window
+        .set_fullscreen(fullscreen)
+        .map_err(|e| e.to_string())?;
+    window.is_fullscreen().map_err(|e| e.to_string())
+}
+
 fn spawn_event_forwarder(app: AppHandle, node: Arc<PeerNode>) {
     let mut rx = node.subscribe();
     tauri::async_runtime::spawn(async move {
@@ -160,6 +174,8 @@ pub fn run() {
             set_gpu_preference,
             set_pairing_pin,
             send_remote_input,
+            request_os_permissions,
+            set_window_fullscreen,
         ])
         .run(tauri::generate_context!())
         .expect("error while running LocalConnect Tauri application");

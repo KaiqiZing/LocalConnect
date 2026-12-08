@@ -5,6 +5,7 @@ import type {
   GpuPreference,
   InputEvent,
   LocalSystemSnapshot,
+  PermissionStatus,
   SessionEvent,
   SessionStatus,
 } from "../types";
@@ -23,6 +24,8 @@ export interface BackendTransport {
   setGpuPreference(preference: GpuPreference): Promise<LocalSystemSnapshot>;
   setPairingPin(pin: string): Promise<void>;
   sendInput(event: InputEvent): Promise<void>;
+  requestOsPermissions(): Promise<PermissionStatus>;
+  setWindowFullscreen(fullscreen: boolean): Promise<boolean>;
   onEvent(handler: (ev: SessionEvent) => void): () => void;
 }
 
@@ -30,67 +33,87 @@ function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
+type InvokeFn = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+
 class TauriBackend implements BackendTransport {
   readonly mode = "tauri" as const;
+  private cachedInvoke: InvokeFn | null = null;
+
+  private async getInvoke(): Promise<InvokeFn> {
+    if (this.cachedInvoke) return this.cachedInvoke;
+    const mod = await import("@tauri-apps/api/core");
+    this.cachedInvoke = mod.invoke;
+    return this.cachedInvoke;
+  }
 
   async getSystemSnapshot(): Promise<LocalSystemSnapshot> {
-    const { invoke } = await import("@tauri-apps/api/core");
+    const invoke = await this.getInvoke();
     return invoke<LocalSystemSnapshot>("get_system_snapshot");
   }
 
   async getSessionStatus(): Promise<SessionStatus> {
-    const { invoke } = await import("@tauri-apps/api/core");
+    const invoke = await this.getInvoke();
     return invoke<SessionStatus>("get_session_status");
   }
 
   async listDiscoveredPeers(): Promise<DiscoveredPeer[]> {
-    const { invoke } = await import("@tauri-apps/api/core");
+    const invoke = await this.getInvoke();
     return invoke<DiscoveredPeer[]>("list_discovered_peers");
   }
 
   async startHost(port: number, pin: string): Promise<number> {
-    const { invoke } = await import("@tauri-apps/api/core");
+    const invoke = await this.getInvoke();
     return invoke<number>("start_host", { port, pin });
   }
 
   async stopHost(): Promise<void> {
-    const { invoke } = await import("@tauri-apps/api/core");
+    const invoke = await this.getInvoke();
     await invoke("stop_host");
   }
 
   async connectToPeer(addr: string, pin: string): Promise<SessionStatus> {
-    const { invoke } = await import("@tauri-apps/api/core");
+    const invoke = await this.getInvoke();
     return invoke<SessionStatus>("connect_to_peer", { addr, pin });
   }
 
   async disconnectPeer(): Promise<void> {
-    const { invoke } = await import("@tauri-apps/api/core");
+    const invoke = await this.getInvoke();
     await invoke("disconnect_peer");
   }
 
   async switchControlDirection(direction: ControlDirection): Promise<SessionStatus> {
-    const { invoke } = await import("@tauri-apps/api/core");
+    const invoke = await this.getInvoke();
     return invoke<SessionStatus>("switch_control_direction", { direction });
   }
 
   async updateDisplayNegotiation(negotiation: DisplayNegotiation): Promise<void> {
-    const { invoke } = await import("@tauri-apps/api/core");
+    const invoke = await this.getInvoke();
     await invoke("update_display_negotiation", { negotiation });
   }
 
   async setGpuPreference(preference: GpuPreference): Promise<LocalSystemSnapshot> {
-    const { invoke } = await import("@tauri-apps/api/core");
+    const invoke = await this.getInvoke();
     return invoke<LocalSystemSnapshot>("set_gpu_preference", { preference });
   }
 
   async setPairingPin(pin: string): Promise<void> {
-    const { invoke } = await import("@tauri-apps/api/core");
+    const invoke = await this.getInvoke();
     await invoke("set_pairing_pin", { pin });
   }
 
   async sendInput(event: InputEvent): Promise<void> {
-    const { invoke } = await import("@tauri-apps/api/core");
+    const invoke = await this.getInvoke();
     await invoke("send_remote_input", { event });
+  }
+
+  async requestOsPermissions(): Promise<PermissionStatus> {
+    const invoke = await this.getInvoke();
+    return invoke<PermissionStatus>("request_os_permissions");
+  }
+
+  async setWindowFullscreen(fullscreen: boolean): Promise<boolean> {
+    const invoke = await this.getInvoke();
+    return invoke<boolean>("set_window_fullscreen", { fullscreen });
   }
 
   onEvent(handler: (ev: SessionEvent) => void): () => void {
@@ -123,9 +146,6 @@ class TauriBackend implements BackendTransport {
   }
 }
 
-/**
- * Connects to `localconnect-cli bridge --ws-port 47830` when opened in a regular browser.
- */
 class WebSocketBridgeBackend implements BackendTransport {
   readonly mode = "websocket" as const;
   private ws: WebSocket;
@@ -206,15 +226,27 @@ class WebSocketBridgeBackend implements BackendTransport {
       this.ws.send(JSON.stringify({ cmd: "send_input", event }));
     }
   }
+  requestOsPermissions(): Promise<PermissionStatus> {
+    return this.call("request_os_permissions");
+  }
+  async setWindowFullscreen(fullscreen: boolean): Promise<boolean> {
+    try {
+      if (fullscreen && !document.fullscreenElement) {
+        await document.documentElement.requestFullscreen();
+      } else if (!fullscreen && document.fullscreenElement) {
+        await document.exitFullscreen();
+      }
+    } catch {
+      // CSS full-viewport fallback still applies
+    }
+    return fullscreen;
+  }
   onEvent(handler: (ev: SessionEvent) => void): () => void {
     this.listeners.add(handler);
     return () => this.listeners.delete(handler);
   }
 }
 
-/**
- * Safe browser-only fallback when neither Tauri nor `localconnect-cli bridge` is running.
- */
 class OfflinePreviewBackend implements BackendTransport {
   readonly mode = "offline-preview" as const;
   private status: SessionStatus = {
@@ -299,6 +331,10 @@ class OfflinePreviewBackend implements BackendTransport {
         estimated_vram_mb: 160,
       },
       ffmpeg_hw_preview_cmd: null,
+      permissions: {
+        screen_recording_granted: true,
+        accessibility_granted: true,
+      },
       telemetry: {
         os: "windows",
         gpu_name: "Preview GPU (10 GB VRAM Demo)",
@@ -361,6 +397,21 @@ class OfflinePreviewBackend implements BackendTransport {
     this.status.pairing_pin = pin;
   }
   async sendInput(): Promise<void> {}
+  async requestOsPermissions(): Promise<PermissionStatus> {
+    return { screen_recording_granted: true, accessibility_granted: true };
+  }
+  async setWindowFullscreen(fullscreen: boolean): Promise<boolean> {
+    try {
+      if (fullscreen && !document.fullscreenElement) {
+        await document.documentElement.requestFullscreen();
+      } else if (!fullscreen && document.fullscreenElement) {
+        await document.exitFullscreen();
+      }
+    } catch {
+      // CSS full-viewport fallback still applies
+    }
+    return fullscreen;
+  }
   onEvent(): () => void {
     return () => {};
   }
@@ -371,7 +422,6 @@ export async function createBackend(): Promise<BackendTransport> {
     return new TauriBackend();
   }
 
-  // Try connecting to local Rust WebSocket bridge (`localconnect-cli bridge`)
   const wsUrl = "ws://127.0.0.1:47830";
   try {
     const ws = await new Promise<WebSocket>((resolve, reject) => {

@@ -3,12 +3,14 @@ import type { InputEvent, MouseButton, UiFrameEvent } from "../types";
 export interface RemoteCanvasCallbacks {
   onInput: (ev: InputEvent) => void;
   onViewportResized: (width: number, height: number, dpr: number) => void;
+  onDoubleClickViewport: () => void;
   canSendInput: () => boolean;
+  doubleClickTogglesFullscreen: () => boolean;
 }
 
 /**
- * Low-latency HiDPI remote viewport renderer with normalized bidirectional input capture.
- * Caps queued frame decodes to 1 in-flight frame so viewer GPU/VRAM stays strictly minimal.
+ * Low-latency HiDPI remote viewport renderer with pixel-accurate object-fit:contain
+ * coordinate mapping, pointer-capture dragging, keyboard/wheel control, and double-click fullscreen.
  */
 export class RemoteCanvasController {
   private canvas: HTMLCanvasElement;
@@ -32,7 +34,7 @@ export class RemoteCanvasController {
 
   public pushFrame(frame: UiFrameEvent): void {
     if (this.decoding) {
-      // Drop older queued frame (keep latest) to maintain zero-lag LAN responsiveness
+      // Keep only the latest pending frame to avoid latency buildup
       this.pendingFrame = frame;
       return;
     }
@@ -84,10 +86,30 @@ export class RemoteCanvasController {
     }
   }
 
-  private normalizePointer(e: MouseEvent): { x_norm: number; y_norm: number } {
+  /**
+   * Compute the exact rendered video rectangle inside the `<canvas>` when CSS
+   * `object-fit: contain` is active, excluding black letterbox/pillarbox margins.
+   */
+  private getRenderedVideoRect(): { left: number; top: number; width: number; height: number } {
     const rect = this.canvas.getBoundingClientRect();
-    const x = (e.clientX - rect.left) / Math.max(rect.width, 1);
-    const y = (e.clientY - rect.top) / Math.max(rect.height, 1);
+    const cw = this.canvas.width;
+    const ch = this.canvas.height;
+    if (cw <= 0 || ch <= 0 || rect.width <= 0 || rect.height <= 0) {
+      return { left: rect.left, top: rect.top, width: Math.max(rect.width, 1), height: Math.max(rect.height, 1) };
+    }
+
+    const scale = Math.min(rect.width / cw, rect.height / ch);
+    const drawnW = cw * scale;
+    const drawnH = ch * scale;
+    const left = rect.left + (rect.width - drawnW) / 2;
+    const top = rect.top + (rect.height - drawnH) / 2;
+    return { left, top, width: Math.max(drawnW, 1), height: Math.max(drawnH, 1) };
+  }
+
+  private normalizePointer(e: MouseEvent | PointerEvent): { x_norm: number; y_norm: number } {
+    const vRect = this.getRenderedVideoRect();
+    const x = (e.clientX - vRect.left) / vRect.width;
+    const y = (e.clientY - vRect.top) / vRect.height;
     return {
       x_norm: Math.min(1, Math.max(0, x)),
       y_norm: Math.min(1, Math.max(0, y)),
@@ -103,20 +125,26 @@ export class RemoteCanvasController {
   }
 
   private attachEvents(): void {
-    this.canvas.addEventListener("mousemove", (e) => {
+    this.canvas.addEventListener("pointermove", (e) => {
       if (!this.callbacks.canSendInput()) return;
       const now = performance.now();
-      // Cap pointer dispatch to ~120Hz so LAN control packets stay crisp without flooding
-      if (now - this.lastMoveSentAt < 8) return;
+      // Cap pointer dispatch to ~120Hz (and immediately emit while dragging if >= 6ms)
+      const minInterval = e.buttons !== 0 ? 6 : 8;
+      if (now - this.lastMoveSentAt < minInterval) return;
       this.lastMoveSentAt = now;
       const pos = this.normalizePointer(e);
       this.callbacks.onInput({ kind: "mouse_move", ...pos });
     });
 
-    this.canvas.addEventListener("mousedown", (e) => {
+    this.canvas.addEventListener("pointerdown", (e) => {
       this.canvas.focus();
       if (!this.callbacks.canSendInput()) return;
       e.preventDefault();
+      try {
+        this.canvas.setPointerCapture(e.pointerId);
+      } catch {
+        // Ignore if capture is unsupported
+      }
       const pos = this.normalizePointer(e);
       this.callbacks.onInput({
         kind: "mouse_down",
@@ -125,7 +153,14 @@ export class RemoteCanvasController {
       });
     });
 
-    this.canvas.addEventListener("mouseup", (e) => {
+    this.canvas.addEventListener("pointerup", (e) => {
+      if (this.canvas.hasPointerCapture?.(e.pointerId)) {
+        try {
+          this.canvas.releasePointerCapture(e.pointerId);
+        } catch {
+          // ignore
+        }
+      }
       if (!this.callbacks.canSendInput()) return;
       e.preventDefault();
       const pos = this.normalizePointer(e);
@@ -134,6 +169,12 @@ export class RemoteCanvasController {
         button: this.mapButton(e.button),
         ...pos,
       });
+    });
+
+    this.canvas.addEventListener("dblclick", (e) => {
+      if (!this.callbacks.doubleClickTogglesFullscreen()) return;
+      e.preventDefault();
+      this.callbacks.onDoubleClickViewport();
     });
 
     this.canvas.addEventListener("contextmenu", (e) => {
@@ -156,15 +197,15 @@ export class RemoteCanvasController {
 
     this.canvas.addEventListener("keydown", (e) => {
       if (!this.callbacks.canSendInput()) return;
-      // Reserve Ctrl+Alt+S for instant bidirectional control swap
-      if (e.ctrlKey && e.altKey && e.code === "KeyS") return;
+      // Reserve Ctrl+Alt+S (bidirectional swap) and F11 (fullscreen toggle) for LocalConnect
+      if ((e.ctrlKey && e.altKey && e.code === "KeyS") || e.code === "F11") return;
       e.preventDefault();
       this.callbacks.onInput({ kind: "key_down", code: e.code, key: e.key });
     });
 
     this.canvas.addEventListener("keyup", (e) => {
       if (!this.callbacks.canSendInput()) return;
-      if (e.ctrlKey && e.altKey && e.code === "KeyS") return;
+      if ((e.ctrlKey && e.altKey && e.code === "KeyS") || e.code === "F11") return;
       e.preventDefault();
       this.callbacks.onInput({ kind: "key_up", code: e.code, key: e.key });
     });
